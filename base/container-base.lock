@@ -3,4 +3,4 @@
 # Builds always use BASE_REPO@BASE_DIGEST, never the moving tag.
 BASE_REPO=registry.access.redhat.com/ubi9/ubi-minimal
 BASE_TAG=latest
-BASE_DIGEST=
+BASE_DIGEST=sha256:d529488be6796da23a6957df54c1ba7319372de0b1e35f941626998ccdbcfa2b
