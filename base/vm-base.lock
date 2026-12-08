@@ -1,0 +1,7 @@
+# Approved golden base for the VM path.
+# AWS publishes the newest Amazon Linux 2023 AMI ID in this public SSM parameter.
+# The factory copies that ID into SOURCE_AMI (scripts/pin-vm-base.sh); Packer only ever uses SOURCE_AMI.
+# AMI IDs differ per region, so the region is pinned too.
+SSM_PARAMETER=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+SOURCE_AMI=
+SOURCE_AMI_REGION=

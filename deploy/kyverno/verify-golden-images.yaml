@@ -1,0 +1,101 @@
+# Consumer protection in Kubernetes (Kyverno admission policy).
+# In namespaces labelled  golden-images=enforced :
+#   1. only golden images from this factory may run (no other registries)
+#   2. the image must be signed by the factory workflow, AND carry signed SBOM, SLSA provenance,
+#      and passing test-results attestations. Unsigned or tampered images are rejected.
+# OWNER and REPO are replaced at apply time (see admission-demo.yml):
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-golden-images
+  annotations:
+    policies.kyverno.io/title: Only signed golden images
+    policies.kyverno.io/description: >-
+      Pods in enforced namespaces may only use golden images that the image factory signed,
+      with signed SBOM, provenance and test-result attestations.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  webhookTimeoutSeconds: 30
+  rules:
+    # Rule 1: block anything that is not a golden image.
+    - name: only-golden-images
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchLabels:
+                  golden-images: enforced
+      validate:
+        message: "Only golden images from ghcr.io/OWNER/golden-* are allowed in this namespace."
+        foreach:
+          - list: "request.object.spec.[initContainers, ephemeralContainers, containers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.image }}"
+                    operator: NotEquals
+                    value: "ghcr.io/OWNER/golden-*"
+
+    # Rule 2: golden images must be signed and carry the required signed attestations.
+    - name: verify-signature-and-attestations
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchLabels:
+                  golden-images: enforced
+      verifyImages:
+        - imageReferences:
+            - "ghcr.io/OWNER/golden-*"
+          imageRegistryCredentials:
+            secrets: ["ghcr-creds"]   # in the kyverno namespace; not needed for public packages
+          mutateDigest: true          # rewrite tags to the verified digest
+          verifyDigest: true
+          required: true
+          attestors:
+            - count: 1
+              entries:
+                # Keyless: trust only workflows in the factory repo on main.
+                - keyless:
+                    subjectRegExp: "^https://github\\.com/OWNER/REPO/\\.github/workflows/.+@refs/heads/main$"
+                    issuer: "https://token.actions.githubusercontent.com"
+                    rekor:
+                      url: https://rekor.sigstore.dev
+                # Key mode (key kept in a vault/KMS): replace the keyless entry with
+                # - keys:
+                #     publicKeys: |-
+                #       -----BEGIN PUBLIC KEY-----
+                #       ...contents of cosign.pub...
+                #       -----END PUBLIC KEY-----
+          attestations:
+            - type: https://spdx.dev/Document
+              attestors:
+                - entries:
+                    - keyless:
+                        subjectRegExp: "^https://github\\.com/OWNER/REPO/\\.github/workflows/.+@refs/heads/main$"
+                        issuer: "https://token.actions.githubusercontent.com"
+            - type: https://slsa.dev/provenance/v1
+              attestors:
+                - entries:
+                    - keyless:
+                        subjectRegExp: "^https://github\\.com/OWNER/REPO/\\.github/workflows/.+@refs/heads/main$"
+                        issuer: "https://token.actions.githubusercontent.com"
+              conditions:
+                - all:
+                    - key: "{{ buildDefinition.externalParameters.workflow.repository }}"
+                      operator: Equals
+                      value: "https://github.com/OWNER/REPO"
+            - type: https://github.com/OWNER/REPO/attestations/test-results/v1
+              attestors:
+                - entries:
+                    - keyless:
+                        subjectRegExp: "^https://github\\.com/OWNER/REPO/\\.github/workflows/.+@refs/heads/main$"
+                        issuer: "https://token.actions.githubusercontent.com"
+              conditions:
+                - all:
+                    - key: "{{ passed }}"
+                      operator: Equals
+                      value: true

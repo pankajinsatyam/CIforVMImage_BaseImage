@@ -1,0 +1,12 @@
+# Generated during pipeline runs
+security/generated/
+vm/out/
+evidence/
+results/
+scan/
+reports/*.md
+verify-out/
+record/
+*.tar
+__pycache__/
+cosign.key

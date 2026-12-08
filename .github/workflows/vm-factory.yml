@@ -1,0 +1,302 @@
+# VM PATH of the golden image factory (Amazon Linux 2023 AMI with Packer).
+# Same controls as the container path:
+#   1 pin base AMI -> 2 Packer build: harden, in-VM tests, SBOM, scan gate (fail = no AMI)
+#   -> 3 publish a signed "VM image record" (AMI ID + evidence) to GHCR, tag the AMI as dev
+# Needs AWS access: secret AWS_ROLE_ARN (preferred, OIDC) or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY.
+name: VM factory
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "vm/**"
+      - "base/vm-base.lock"
+      - "security/**"
+      - ".github/workflows/vm-factory.yml"
+  workflow_dispatch:
+    inputs:
+      refresh_base:
+        description: "Look up the newest Amazon Linux 2023 AMI before building"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      refresh_base:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-factory-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  RECORD_NAME: golden-al2023-ami
+  PACKER_VERSION: "1.11.2"
+
+jobs:
+  # ---------------------------------------------------------------- checks + 1. pin base
+  pin-base:
+    name: 1. Check AWS access and pin base AMI
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      enabled: ${{ steps.aws.outputs.enabled }}
+      source_ami: ${{ steps.pin.outputs.source_ami }}
+      ssm_parameter: ${{ steps.pin.outputs.ssm_parameter }}
+      commit: ${{ steps.commit.outputs.commit }}
+      version: ${{ steps.version.outputs.version }}
+      started_on: ${{ steps.version.outputs.started_on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Is AWS configured?
+        id: aws
+        env:
+          ROLE: ${{ secrets.AWS_ROLE_ARN }}
+          KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        run: |
+          if [[ -n "$ROLE" || -n "$KEY" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::VM path skipped: add secret AWS_ROLE_ARN (or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY). See README."
+          fi
+
+      - name: Exceptions need an owner and an expiry
+        if: steps.aws.outputs.enabled == 'true'
+        run: |
+          pip install --quiet pyyaml
+          python3 scripts/exceptions.py validate security/exceptions.yaml
+
+      - uses: ./.github/actions/aws-login
+        if: steps.aws.outputs.enabled == 'true'
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          region: ${{ env.AWS_REGION }}
+
+      - name: Resolve and pin base AMI
+        id: pin
+        if: steps.aws.outputs.enabled == 'true'
+        run: |
+          flag=""
+          [[ "${{ inputs.refresh_base }}" == "true" ]] && flag="--refresh"
+          bash scripts/pin-vm-base.sh $flag | tee -a "$GITHUB_OUTPUT"
+
+      - name: Record new base AMI in Git
+        id: commit
+        if: steps.aws.outputs.enabled == 'true'
+        run: |
+          if [[ "${{ steps.pin.outputs.changed }}" == "true" ]]; then
+            sha=$(bash scripts/commit-lock.sh base/vm-base.lock "chore(base): pin VM base to ${{ steps.pin.outputs.source_ami }} (${AWS_REGION})")
+          else
+            sha=$(git rev-parse HEAD)
+          fi
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Version string
+        id: version
+        if: steps.aws.outputs.enabled == 'true'
+        run: |
+          sha="${{ steps.commit.outputs.commit }}"
+          echo "version=$(date -u +%Y%m%d.%H%M)-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "started_on=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------- 2. build, harden, test, SBOM, scan
+  build:
+    name: 2. Packer build (harden, test, SBOM, scan gate)
+    needs: pin-base
+    if: needs.pin-base.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      ami_id: ${{ steps.ami.outputs.ami_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pin-base.outputs.commit }}
+
+      - uses: hashicorp/setup-packer@v3
+        with:
+          version: ${{ env.PACKER_VERSION }}
+
+      - name: Active exceptions for the VM path
+        run: |
+          pip install --quiet pyyaml
+          mkdir -p security/generated
+          python3 scripts/exceptions.py trivyignore security/exceptions.yaml security/generated/.trivyignore --scope vm
+
+      - uses: ./.github/actions/aws-login
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          region: ${{ env.AWS_REGION }}
+
+      - name: Packer init and validate
+        run: |
+          packer init vm/golden-al2023.pkr.hcl
+          packer validate \
+            -var "region=${AWS_REGION}" \
+            -var "source_ami=${{ needs.pin-base.outputs.source_ami }}" \
+            -var "version=${{ needs.pin-base.outputs.version }}" \
+            -var "trivyignore_path=${PWD}/security/generated/.trivyignore" \
+            vm/golden-al2023.pkr.hcl
+
+      - name: Packer build
+        run: |
+          packer build -color=false \
+            -var "region=${AWS_REGION}" \
+            -var "source_ami=${{ needs.pin-base.outputs.source_ami }}" \
+            -var "version=${{ needs.pin-base.outputs.version }}" \
+            -var "git_commit=${{ needs.pin-base.outputs.commit }}" \
+            -var "build_run_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            -var "trivyignore_path=${PWD}/security/generated/.trivyignore" \
+            vm/golden-al2023.pkr.hcl
+
+      - name: Read the new AMI ID
+        id: ami
+        run: |
+          ami=$(jq -r '.builds[-1].artifact_id' vm/out/packer-manifest.json | cut -d: -f2)
+          echo "ami_id=${ami}" >> "$GITHUB_OUTPUT"
+          echo "Built ${ami}"
+
+      - name: Show test results
+        if: always()
+        run: |
+          [[ -f vm/out/tests.json ]] || { echo "no test report"; exit 0; }
+          {
+            echo "## VM validation tests (run inside the build instance)"
+            echo "| Test | Result |"
+            echo "|---|---|"
+            jq -r '.results[] | "| \(.name) | \(if .passed then "PASS" else "FAIL" end) |"' vm/out/tests.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vm-evidence
+          path: vm/out/
+          retention-days: 30
+
+  # ---------------------------------------------------------------- 3. publish signed record
+  publish:
+    name: 3. Publish signed VM image record (dev)
+    needs: [pin-base, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      COSIGN_KEY_REF: ${{ vars.COSIGN_KEY_REF }}
+      FACTORY_COMMIT: ${{ needs.pin-base.outputs.commit }}
+      FACTORY_STARTED_ON: ${{ needs.pin-base.outputs.started_on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pin-base.outputs.commit }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-evidence
+          path: evidence
+
+      - uses: sigstore/cosign-installer@v3
+      - uses: imjasonh/setup-crane@v0.4
+      - uses: oras-project/setup-oras@v1
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write the VM image record
+        run: |
+          jq -n \
+            --arg ami "${{ needs.build.outputs.ami_id }}" \
+            --arg region "$AWS_REGION" \
+            --arg version "${{ needs.pin-base.outputs.version }}" \
+            --arg source_ami "${{ needs.pin-base.outputs.source_ami }}" \
+            --arg commit "${{ needs.pin-base.outputs.commit }}" \
+            --arg sbom_sha "sha256:$(sha256sum evidence/sbom.spdx.json | cut -d' ' -f1)" \
+            --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{kind:"vm-image", name:"golden-al2023", ami_id:$ami, region:$region, version:$version,
+              source_ami:$source_ami, git_commit:$commit, sbom_sha256:$sbom_sha, created:$created}' \
+            > evidence/vm-image.json
+          cat evidence/vm-image.json
+
+      - name: Push record + evidence to GHCR as an OCI artifact
+        id: push
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="ghcr.io/${owner}/${RECORD_NAME}"
+          tag="dev-${{ needs.pin-base.outputs.version }}"
+          cd evidence
+          oras push "${repo}:${tag}" \
+            --artifact-type application/vnd.golden-image-factory.vm-image.v1 \
+            --annotation "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            vm-image.json:application/json \
+            sbom.spdx.json:application/spdx+json \
+            vuln-report.json:application/json \
+            tests.json:application/json
+          cd ..
+          digest=$(crane digest "${repo}:${tag}")
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Provenance (who, which commit, which runner, which base AMI)
+        run: |
+          python3 scripts/make_provenance.py --kind vm \
+            --base-uri "ssm:${{ needs.pin-base.outputs.ssm_parameter }}@${AWS_REGION}" \
+            --base-digest "${{ needs.pin-base.outputs.source_ami }}" \
+            --out evidence/provenance.json
+
+      - name: Sign with Cosign and attach signed attestations
+        run: bash scripts/sign-and-attest.sh "${{ steps.push.outputs.ref }}" evidence | tee sign.log
+
+      - name: Move the 'dev' tag to this signed record
+        run: crane tag "${{ steps.push.outputs.ref }}" dev
+
+      - uses: ./.github/actions/aws-login
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          region: ${{ env.AWS_REGION }}
+
+      - name: Link the AMI to its signed record
+        run: |
+          aws ec2 create-tags --region "$AWS_REGION" --resources "${{ needs.build.outputs.ami_id }}" \
+            --tags "Key=SignedRecord,Value=${{ steps.push.outputs.ref }}" "Key=Signed,Value=true"
+
+      - name: Summary
+        run: |
+          {
+            echo "## Golden VM image published to dev"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| AMI | \`${{ needs.build.outputs.ami_id }}\` (${AWS_REGION}) |"
+            echo "| Signed record | \`${{ steps.push.outputs.ref }}\` |"
+            echo "| Base AMI | \`${{ needs.pin-base.outputs.source_ami }}\` |"
+            echo "| Commit | \`${{ needs.pin-base.outputs.commit }}\` |"
+            echo "| Signing | $(grep '^signing_mode=' sign.log | cut -d= -f2-) |"
+            echo
+            echo "Before launching, consumers run: \`scripts/verify-vm-image.sh dev\`"
+          } >> "$GITHUB_STEP_SUMMARY"

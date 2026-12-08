@@ -1,0 +1,114 @@
+# PROMOTION: dev -> prod, only if every check passes.
+# Nothing is rebuilt. The exact digest that was tested in dev gets the 'prod' tag, so its
+# signatures and attestations stay valid. Add required reviewers to the 'prod' environment
+# (Settings > Environments) to make this a human approval step too.
+name: Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: Which image to promote
+        type: choice
+        options: [container, vm]
+        default: container
+      source_tag:
+        description: Tag to promote (dev = newest dev build, or a specific dev-<version>)
+        type: string
+        default: dev
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  TRIVY_IMAGE: aquasec/trivy:0.58.1
+
+jobs:
+  promote:
+    name: Verify and promote ${{ inputs.kind }} to prod
+    runs-on: ubuntu-latest
+    environment: prod
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      FACTORY_REPO: ${{ github.repository }}
+      COSIGN_PUBLIC_KEY_REF: ${{ vars.COSIGN_PUBLIC_KEY_REF }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3
+      - uses: imjasonh/setup-crane@v0.4
+      - uses: oras-project/setup-oras@v1
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve tag to digest
+        id: ref
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          if [[ "${{ inputs.kind }}" == "container" ]]; then name=golden-ubi9-minimal; else name=golden-al2023-ami; fi
+          repo="ghcr.io/${owner}/${name}"
+          digest=$(crane digest "${repo}:${{ inputs.source_tag }}")
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "prod_tag=prod-$(date -u +%Y%m%d)-${digest:7:12}" >> "$GITHUB_OUTPUT"
+
+      - name: "CHECK: signed by the factory, with SBOM, provenance, fresh scan and passing tests"
+        env:
+          # Containers are re-scanned in the next step, so an older build scan is fine.
+          # AMIs cannot be re-scanned without launching them, so their scan must be recent.
+          MAX_SCAN_AGE_DAYS: ${{ inputs.kind == 'container' && '30' || '7' }}
+        run: bash scripts/verify-image.sh "${{ steps.ref.outputs.ref }}" verify-out
+
+      - name: "CHECK: re-scan today against the newest CVE data (container)"
+        if: inputs.kind == 'container'
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pip install --quiet pyyaml
+          mkdir -p security/generated
+          python3 scripts/exceptions.py trivyignore security/exceptions.yaml security/generated/.trivyignore --scope container
+          docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD -v "$PWD/security/generated:/ex" "$TRIVY_IMAGE" \
+            image --scanners vuln --severity CRITICAL --no-progress --ignorefile /ex/.trivyignore --exit-code 1 \
+            "${{ steps.ref.outputs.ref }}"
+
+      - name: Promote container (same digest gets prod tags)
+        if: inputs.kind == 'container'
+        run: |
+          crane tag "${{ steps.ref.outputs.ref }}" prod
+          crane tag "${{ steps.ref.outputs.ref }}" "${{ steps.ref.outputs.prod_tag }}"
+
+      - uses: ./.github/actions/aws-login
+        if: inputs.kind == 'vm'
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          region: ${{ env.AWS_REGION }}
+
+      - name: Promote VM (record gets prod tags, AMI tagged Stage=prod)
+        if: inputs.kind == 'vm'
+        run: |
+          oras pull "${{ steps.ref.outputs.ref }}" -o record
+          ami=$(jq -r '.ami_id' record/vm-image.json)
+          region=$(jq -r '.region' record/vm-image.json)
+          aws ec2 create-tags --region "$region" --resources "$ami" --tags Key=Stage,Value=prod
+          crane tag "${{ steps.ref.outputs.ref }}" prod
+          crane tag "${{ steps.ref.outputs.ref }}" "${{ steps.ref.outputs.prod_tag }}"
+          echo "AMI ${ami} (${region}) is now prod"
+
+      - name: Summary
+        run: |
+          {
+            echo "## Promoted ${{ inputs.kind }} image to prod"
+            echo "- Digest: \`${{ steps.ref.outputs.ref }}\`"
+            echo "- Tags: \`prod\`, \`${{ steps.ref.outputs.prod_tag }}\`"
+            echo "- Approved by: ${{ github.actor }} (run ${{ github.run_id }})"
+          } >> "$GITHUB_STEP_SUMMARY"

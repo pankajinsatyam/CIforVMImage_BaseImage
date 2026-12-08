@@ -1,0 +1,53 @@
+# CHILD PIPELINE: validation tests for a freshly built container image.
+# Called by container-factory.yml. It loads the built archive, runs the test suite, and
+# hands the results back as an artifact that is later signed and attached to the image.
+name: Validate container (child)
+
+on:
+  workflow_call:
+    inputs:
+      build_artifact:
+        description: Name of the artifact holding image.tar
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Run validation tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.build_artifact }}
+          path: evidence
+
+      - name: Load the candidate image
+        run: docker load -i evidence/image.tar
+
+      - name: Run tests
+        run: |
+          mkdir -p results
+          python3 tests/container/test_image.py golden-ubi9-minimal:candidate results/tests.json
+
+      - name: Show results in the job summary
+        if: always()
+        run: |
+          [[ -f results/tests.json ]] || exit 0
+          {
+            echo "## Container validation tests"
+            echo "| Test | Result |"
+            echo "|---|---|"
+            jq -r '.results[] | "| \(.name) | \(if .passed then "PASS" else "FAIL" end) |"' results/tests.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container-tests
+          path: results/
+          retention-days: 30

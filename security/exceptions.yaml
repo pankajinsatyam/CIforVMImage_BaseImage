@@ -1,0 +1,18 @@
+# Vulnerability exceptions (risk acceptances).
+#
+# Rules, enforced by scripts/exceptions.py:
+#   - every entry needs: id, owner, reason, approved, expires
+#   - expires must be at most 90 days after approved
+#   - an expired entry is simply ignored, so the scan gate starts failing again
+#   - scope says which path it applies to: container, vm, or both
+#
+# Example (remove the leading "# " to use it):
+#
+#   - id: CVE-2026-12345
+#     owner: pankaj
+#     reason: No fixed package from Red Hat yet; the library is not reachable from our services.
+#     approved: 2026-12-09
+#     expires: 2027-01-31
+#     scope: [container, vm]
+
+exceptions: []

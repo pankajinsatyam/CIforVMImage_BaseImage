@@ -1,0 +1,6 @@
+# Approved golden base for the CONTAINER path.
+# The factory updates BASE_DIGEST automatically (scripts/pin-container-base.sh).
+# Builds always use BASE_REPO@BASE_DIGEST, never the moving tag.
+BASE_REPO=registry.access.redhat.com/ubi9/ubi-minimal
+BASE_TAG=latest
+BASE_DIGEST=

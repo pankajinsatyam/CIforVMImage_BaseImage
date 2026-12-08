@@ -1,0 +1,303 @@
+# CONTAINER PATH of the golden image factory.
+#   1 pin base  ->  2 build (+SBOM)  ->  3 scan gate  ->  4 tests (child pipeline)
+#   ->  5 publish to dev, sign, attach SBOM / provenance / scan / tests as signed attestations
+# Promotion to prod is a separate, gated workflow (promote.yml).
+name: Container factory
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "containers/**"
+      - "base/container-base.lock"
+      - "policies/**"
+      - "security/**"
+      - "scripts/**"
+      - "tests/container/**"
+      - ".github/workflows/container-factory.yml"
+      - ".github/workflows/validate-container.yml"
+  workflow_dispatch:
+    inputs:
+      refresh_base:
+        description: "Look up the newest base image digest before building"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      refresh_base:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-factory-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: golden-ubi9-minimal
+  TRIVY_IMAGE: aquasec/trivy:0.58.1
+  SYFT_IMAGE: anchore/syft:v1.18.1
+  DOCKLE_IMAGE: goodwithtech/dockle:v0.4.14
+  CONFTEST_IMAGE: openpolicyagent/conftest:v0.56.0
+  GITLEAKS_IMAGE: zricethezav/gitleaks:v8.21.2
+
+jobs:
+  # ---------------------------------------------------------------- static checks
+  # Runs before anything is built: secrets in Git, Dockerfile policy, exception hygiene.
+  static-checks:
+    name: Policy, secrets and exceptions checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret detection in source (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" detect --no-git --source /repo --redact --verbose
+
+      - name: Dockerfile policy checks (Conftest / OPA)
+        run: docker run --rm -v "$PWD:/project" -w /project "$CONFTEST_IMAGE" test --policy policies containers/golden-base/Dockerfile
+
+      - name: Exceptions need an owner and an expiry
+        run: |
+          pip install --quiet pyyaml
+          python3 scripts/exceptions.py validate security/exceptions.yaml
+
+  # ---------------------------------------------------------------- 1. golden base
+  # Pins the approved base by digest (and records it in Git when it changes).
+  pin-base:
+    name: 1. Pin golden base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      base_image: ${{ steps.pin.outputs.base_image }}
+      base_repo: ${{ steps.pin.outputs.base_repo }}
+      base_digest: ${{ steps.pin.outputs.base_digest }}
+      commit: ${{ steps.commit.outputs.commit }}
+      version: ${{ steps.version.outputs.version }}
+      started_on: ${{ steps.version.outputs.started_on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and pin base digest
+        id: pin
+        run: |
+          flag=""
+          [[ "${{ inputs.refresh_base }}" == "true" ]] && flag="--refresh"
+          bash scripts/pin-container-base.sh $flag | tee -a "$GITHUB_OUTPUT"
+
+      - name: Record new base digest in Git
+        id: commit
+        run: |
+          if [[ "${{ steps.pin.outputs.changed }}" == "true" ]]; then
+            sha=$(bash scripts/commit-lock.sh base/container-base.lock "chore(base): pin container base to ${{ steps.pin.outputs.base_digest }}")
+          else
+            sha=$(git rev-parse HEAD)
+          fi
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Version string
+        id: version
+        run: |
+          sha="${{ steps.commit.outputs.commit }}"
+          echo "version=$(date -u +%Y%m%d.%H%M)-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "started_on=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------- 2. build + SBOM
+  build:
+    name: 2. Build image and SBOM
+    needs: [static-checks, pin-base]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pin-base.outputs.commit }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (hardened, non-root) into a local archive
+        uses: docker/build-push-action@v6
+        with:
+          context: containers/golden-base
+          tags: ${{ env.IMAGE_NAME }}:candidate
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          provenance: false
+          sbom: false
+          pull: true
+          build-args: |
+            BASE_IMAGE=${{ needs.pin-base.outputs.base_image }}
+            BASE_DIGEST=${{ needs.pin-base.outputs.base_digest }}
+            VERSION=${{ needs.pin-base.outputs.version }}
+            VCS_REF=${{ needs.pin-base.outputs.commit }}
+            BUILD_DATE=${{ needs.pin-base.outputs.started_on }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Generate SBOM (Syft, SPDX + CycloneDX)
+        run: |
+          mkdir -p evidence
+          cp "${{ runner.temp }}/image.tar" evidence/image.tar
+          docker run --rm -v "$PWD/evidence:/work" "$SYFT_IMAGE" scan docker-archive:/work/image.tar \
+            -o spdx-json=/work/sbom.spdx.json -o cyclonedx-json=/work/sbom.cdx.json
+          sudo chown -R "$(id -u)" evidence
+          echo "Packages in SBOM: $(jq '.packages | length' evidence/sbom.spdx.json)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: container-build
+          path: evidence/
+          retention-days: 7
+
+  # ---------------------------------------------------------------- 3. scanning gate
+  scan:
+    name: 3. Scan gate
+    needs: [pin-base, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pin-base.outputs.commit }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: container-build
+          path: evidence
+
+      - name: Turn active exceptions into a Trivy ignore file
+        run: |
+          pip install --quiet pyyaml
+          mkdir -p security/generated
+          python3 scripts/exceptions.py trivyignore security/exceptions.yaml security/generated/.trivyignore --scope container
+          cp security/generated/.trivyignore evidence/.trivyignore
+
+      - name: Vulnerability reports (all severities)
+        run: |
+          trivy() { docker run --rm -v "$PWD/evidence:/work" -v trivy-cache:/root/.cache "$TRIVY_IMAGE" "$@"; }
+          trivy image --input /work/image.tar --scanners vuln --no-progress --format json -o /work/vuln-report.json
+          trivy image --input /work/image.tar --scanners vuln --no-progress --format cosign-vuln -o /work/vuln.cosign.json
+          trivy image --input /work/image.tar --scanners vuln --no-progress --severity HIGH,CRITICAL --format table
+
+      - name: "GATE: fail on CRITICAL vulnerabilities (minus approved exceptions)"
+        run: |
+          docker run --rm -v "$PWD/evidence:/work" -v trivy-cache:/root/.cache "$TRIVY_IMAGE" \
+            image --input /work/image.tar --scanners vuln --severity CRITICAL --no-progress \
+            --ignorefile /work/.trivyignore --exit-code 1
+
+      - name: "GATE: no secrets baked into the image"
+        run: |
+          docker run --rm -v "$PWD/evidence:/work" -v trivy-cache:/root/.cache "$TRIVY_IMAGE" \
+            image --input /work/image.tar --scanners secret --no-progress --exit-code 1
+
+      - name: "GATE: CIS Docker image checks (Dockle)"
+        run: |
+          # CIS-DI-0006 (HEALTHCHECK) is skipped: a base image has no service to health-check.
+          docker run --rm -v "$PWD/evidence:/work" "$DOCKLE_IMAGE" \
+            --input /work/image.tar -i CIS-DI-0006 --exit-code 1 --exit-level warn
+
+      - name: Keep scan results
+        if: always()
+        run: sudo chown -R "$(id -u)" evidence && mkdir -p scan && cp evidence/vuln-report.json evidence/vuln.cosign.json scan/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container-scan
+          path: scan/
+          retention-days: 30
+
+  # ---------------------------------------------------------------- 4. tests (child pipeline)
+  validate:
+    name: 4. Validation tests
+    needs: build
+    uses: ./.github/workflows/validate-container.yml
+    with:
+      build_artifact: container-build
+
+  # ---------------------------------------------------------------- 5. publish + sign
+  publish:
+    name: 5. Publish to dev, sign, attest
+    needs: [pin-base, scan, validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # push to GitHub Container Registry
+      id-token: write   # keyless signing identity (not needed when a key is used)
+    env:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      COSIGN_KEY_REF: ${{ vars.COSIGN_KEY_REF }}
+      FACTORY_COMMIT: ${{ needs.pin-base.outputs.commit }}
+      FACTORY_STARTED_ON: ${{ needs.pin-base.outputs.started_on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pin-base.outputs.commit }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: container-build
+          path: evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: container-scan
+          path: evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: container-tests
+          path: evidence
+
+      - uses: sigstore/cosign-installer@v3
+      - uses: imjasonh/setup-crane@v0.4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the exact image that was scanned and tested
+        id: push
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="ghcr.io/${owner}/${IMAGE_NAME}"
+          tag="dev-${{ needs.pin-base.outputs.version }}"
+          docker load -i evidence/image.tar
+          docker tag "${IMAGE_NAME}:candidate" "${repo}:${tag}"
+          docker push "${repo}:${tag}"
+          digest=$(crane digest "${repo}:${tag}")
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Provenance (who, which commit, which runner, which base)
+        run: |
+          python3 scripts/make_provenance.py --kind container \
+            --base-uri "${{ needs.pin-base.outputs.base_repo }}" \
+            --base-digest "${{ needs.pin-base.outputs.base_digest }}" \
+            --out evidence/provenance.json
+
+      - name: Sign with Cosign and attach signed attestations
+        id: sign
+        run: bash scripts/sign-and-attest.sh "${{ steps.push.outputs.ref }}" evidence | tee sign.log
+
+      - name: Move the 'dev' tag to this signed image
+        run: crane tag "${{ steps.push.outputs.ref }}" dev
+
+      - name: Summary
+        run: |
+          {
+            echo "## Golden container image published to dev"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${{ steps.push.outputs.ref }}\` |"
+            echo "| Tags | \`${{ steps.push.outputs.tag }}\`, \`dev\` |"
+            echo "| Base | \`${{ needs.pin-base.outputs.base_image }}\` |"
+            echo "| Commit | \`${{ needs.pin-base.outputs.commit }}\` |"
+            echo "| Signing | $(grep '^signing_mode=' sign.log | cut -d= -f2-) |"
+            echo "| Attestations | SBOM (SPDX), SLSA provenance, vulnerability scan, test results |"
+            echo
+            echo "Promote with the **Promote** workflow (kind: container)."
+          } >> "$GITHUB_STEP_SUMMARY"

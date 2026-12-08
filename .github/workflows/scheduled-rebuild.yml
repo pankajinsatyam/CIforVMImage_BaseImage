@@ -1,0 +1,128 @@
+# SCHEDULE: keeps the golden images fresh.
+# Container: rebuild when the upstream base digest changed OR the current dev image has a
+#            fixable HIGH/CRITICAL vulnerability (a fix has landed), plus every Monday.
+# VM:        rebuild when AWS published a newer Amazon Linux 2023 AMI, plus every Monday.
+name: Scheduled rebuild
+
+on:
+  schedule:
+    - cron: "17 1 * * *"   # daily 01:17 UTC (06:47 IST)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  TRIVY_IMAGE: aquasec/trivy:0.58.1
+
+jobs:
+  # Decides whether the container image needs a rebuild today.
+  check-container:
+    name: Does the container image need a rebuild?
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      rebuild: ${{ steps.decide.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide
+        id: decide
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          source base/container-base.lock
+          reasons=()
+          latest=$(docker buildx imagetools inspect "${BASE_REPO}:${BASE_TAG}" --format '{{.Manifest.Digest}}')
+          [[ "$latest" != "$BASE_DIGEST" ]] && reasons+=("new base digest $latest")
+          [[ "$(date -u +%u)" == "1" ]] && reasons+=("weekly rebuild")
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/golden-ubi9-minimal:dev"
+          if docker buildx imagetools inspect "$image" > /dev/null 2>&1; then
+            # exit code 1 = at least one HIGH/CRITICAL vulnerability that has a fix available
+            if ! docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD "$TRIVY_IMAGE" image --scanners vuln \
+                 --severity HIGH,CRITICAL --ignore-unfixed --no-progress --exit-code 1 --quiet "$image"; then
+              reasons+=("fixable HIGH/CRITICAL vulnerability in current dev image")
+            fi
+          else
+            reasons+=("no dev image yet")
+          fi
+          if (( ${#reasons[@]} )); then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            printf 'Rebuild because: %s\n' "${reasons[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+            echo "Container image is up to date" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  rebuild-container:
+    name: Rebuild container image
+    needs: check-container
+    if: needs.check-container.outputs.rebuild == 'true'
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/container-factory.yml
+    with:
+      refresh_base: true
+    secrets: inherit
+
+  # Decides whether the VM image needs a rebuild today.
+  check-vm:
+    name: Does the VM image need a rebuild?
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      rebuild: ${{ steps.decide.outputs.rebuild }}
+    env:
+      ROLE: ${{ secrets.AWS_ROLE_ARN }}
+      KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/aws-login
+        if: env.ROLE != '' || env.KEY != ''
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          region: ${{ env.AWS_REGION }}
+      - name: Decide
+        id: decide
+        run: |
+          if [[ -z "$ROLE" && -z "$KEY" ]]; then
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"; echo "AWS not configured; VM path skipped"; exit 0
+          fi
+          source base/vm-base.lock
+          latest=$(aws ssm get-parameter --region "$AWS_REGION" --name "$SSM_PARAMETER" --query 'Parameter.Value' --output text)
+          if [[ "$latest" != "$SOURCE_AMI" || "$(date -u +%u)" == "1" ]]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            echo "VM rebuild: lock=$SOURCE_AMI latest=$latest" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+            echo "VM image is up to date ($SOURCE_AMI)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  rebuild-vm:
+    name: Rebuild VM image
+    needs: [check-vm, rebuild-container]
+    # run after the container rebuild (both may commit lock files) but not only when it ran
+    if: always() && needs.check-vm.outputs.rebuild == 'true'
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/vm-factory.yml
+    with:
+      refresh_base: true
+    secrets: inherit

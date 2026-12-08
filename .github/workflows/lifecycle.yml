@@ -1,0 +1,75 @@
+# LIFECYCLE: weekly report of image age, patch lag and adoption, and retirement of old versions.
+# Scheduled runs are a dry run (report only). Run it manually with "apply" to actually delete.
+name: Lifecycle
+
+on:
+  schedule:
+    - cron: "41 2 * * 1"   # Mondays 02:41 UTC (08:11 IST)
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Really delete retired versions (otherwise dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  WARN_DAYS: "60"
+  RETIRE_DAYS: "90"
+  KEEP_PROD: "3"
+
+jobs:
+  report:
+    name: Lifecycle report and retirement
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # needed to delete old package versions
+      id-token: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ADOPTION_TOKEN: ${{ secrets.ADOPTION_TOKEN }}
+      ROLE: ${{ secrets.AWS_ROLE_ARN }}
+      KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Container images and VM image records (GHCR)
+        run: |
+          apply=""
+          [[ "${{ inputs.apply }}" == "true" ]] && apply="--apply"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          for pkg in golden-ubi9-minimal golden-al2023-ami; do
+            python3 scripts/lifecycle.py --owner "$owner" --package "$pkg" $apply --report report.md
+          done
+
+      - uses: ./.github/actions/aws-login
+        if: env.ROLE != '' || env.KEY != ''
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          region: ${{ env.AWS_REGION }}
+
+      - name: Golden AMIs (AWS)
+        if: env.ROLE != '' || env.KEY != ''
+        run: |
+          apply=""
+          [[ "${{ inputs.apply }}" == "true" ]] && apply="--apply"
+          bash scripts/retire-amis.sh $apply report.md
+
+      - name: Publish report
+        if: always()
+        run: |
+          [[ -f report.md ]] && cat report.md >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p reports && cp report.md "reports/lifecycle-$(date -u +%Y%m%d).md" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lifecycle-report
+          path: reports/
+          retention-days: 90
