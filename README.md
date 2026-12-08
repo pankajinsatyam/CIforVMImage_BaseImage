@@ -3,6 +3,8 @@
 One factory, two build paths — **containers** and **VMs** — sharing the same controls.
 Everything runs on GitHub Actions; nothing needs to be installed on your machine.
 
+![Golden Image Factory architecture: container and VM paths through 8 stages, with shared controls for SBOM, scanning, tests and signing](docs/architecture.png)
+
 | Path | Base | Build tool | Output | Published to |
 |---|---|---|---|---|
 | Container | Red Hat UBI 9 minimal, pinned by digest | Docker Buildx | `golden-ubi9-minimal` image | `ghcr.io/<owner>/golden-ubi9-minimal` |
