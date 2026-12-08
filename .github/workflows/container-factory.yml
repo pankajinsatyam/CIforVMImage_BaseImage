@@ -11,6 +11,7 @@ on:
       - "containers/**"
       - "base/container-base.lock"
       - "policies/**"
+      - ".checkov.yaml"
       - "security/**"
       - "scripts/**"
       - "tests/container/**"
@@ -40,12 +41,13 @@ env:
   TRIVY_IMAGE: aquasec/trivy:0.58.1
   SYFT_IMAGE: anchore/syft:v1.18.1
   DOCKLE_IMAGE: goodwithtech/dockle:v0.4.14
-  CONFTEST_IMAGE: openpolicyagent/conftest:v0.56.0
+  CHECKOV_VERSION: "3.4.14"
   GITLEAKS_IMAGE: zricethezav/gitleaks:v8.21.2
 
 jobs:
   # ---------------------------------------------------------------- static checks
-  # Runs before anything is built: secrets in Git, Dockerfile policy, exception hygiene.
+  # Runs before anything is built: secrets in Git, Dockerfile + workflow policy (Checkov),
+  # exception hygiene.
   static-checks:
     name: Policy, secrets and exceptions checks
     runs-on: ubuntu-latest
@@ -55,8 +57,16 @@ jobs:
       - name: Secret detection in source (gitleaks)
         run: docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" detect --no-git --source /repo --redact --verbose
 
-      - name: Dockerfile policy checks (Conftest / OPA)
-        run: docker run --rm -v "$PWD:/project" -w /project "$CONFTEST_IMAGE" test --policy policies containers/golden-base/Dockerfile
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Policy checks on Dockerfiles and workflows (Checkov)
+        run: |
+          # Settings, skipped rules and the reason for each are in .checkov.yaml.
+          # Our own rules (digest-pinned base, no curl | sh) are in policies/checkov/.
+          pip install --quiet "checkov==${CHECKOV_VERSION}"
+          checkov --config-file .checkov.yaml
 
       - name: Exceptions need an owner and an expiry
         run: |
@@ -165,6 +175,10 @@ jobs:
         with:
           name: container-build
           path: evidence
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Turn active exceptions into a Trivy ignore file
         run: |

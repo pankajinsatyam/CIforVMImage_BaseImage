@@ -20,7 +20,7 @@ are the two "repositories", and promotion moves a tag, never rebuilds.
 | 1 | **Golden base** — start from an approved, pinned base; refresh it on a schedule and when a fix lands | `base/container-base.lock`, `scripts/pin-container-base.sh` | `base/vm-base.lock`, `scripts/pin-vm-base.sh` |
 | 2 | **Build from Git** — hardened (CIS), unneeded packages removed, runs as non-root | `containers/golden-base/Dockerfile` | `vm/golden-al2023.pkr.hcl`, `vm/scripts/harden.sh` |
 | 3 | **SBOM + provenance** — what is inside; who built it, from which commit, on which runner | Syft in `container-factory.yml`, `scripts/make_provenance.py` | Syft in `vm/scripts/sbom-and-scan.sh`, same provenance script |
-| 4 | **Scanning gates** — fail on CRITICAL CVEs, policy checks, secret detection; exceptions need owner + expiry | Trivy, Dockle (CIS), Conftest (`policies/`), gitleaks, `security/exceptions.yaml` | Trivy inside the VM, same exceptions file |
+| 4 | **Scanning gates** — fail on CRITICAL CVEs, policy checks, secret detection; exceptions need owner + expiry | Trivy, Dockle (CIS), Checkov (`.checkov.yaml`, `policies/checkov/`), gitleaks, `security/exceptions.yaml` | Trivy inside the VM, same exceptions file |
 | 5 | **Validation tests** in a child pipeline | `validate-container.yml` (child) + `tests/container/` | `vm/tests/validate.sh` (runs inside the build VM) |
 | 6 | **Signing** — Cosign; SBOM, provenance, scan and test results attached as signed attestations | `scripts/sign-and-attest.sh` | same script, on the VM image record |
 | 7 | **Publish + promote** dev → prod only if checks pass | `container-factory.yml` → `promote.yml` | `vm-factory.yml` → `promote.yml` |
@@ -102,6 +102,17 @@ FACTORY_REPO=<owner>/<this-repo> scripts/verify-vm-image.sh prod
 ```
 Feed that AMI ID to Terraform / your launch template. AWS's **Allowed AMIs** account setting can
 add a second guard so only AMIs owned by your account can be launched.
+
+## Policy checks (Checkov)
+Checkov runs before every build, on two things:
+- **Dockerfiles**: Checkov's built-in rules (a USER exists, the last USER is not root, no ADD,
+  no sudo, and more) plus two of our own in `policies/checkov/`: the base must be pinned by
+  digest, and no `curl | sh` downloads.
+- **GitHub Actions workflows**: Checkov's built-in rules for workflows (for example, no
+  overly broad permissions and no script injection from untrusted input).
+
+Skipped rules, each with its reason, are listed in `.checkov.yaml`. Packer templates are not a
+Checkov framework, so the VM path relies on the in-VM tests for its hardening checks.
 
 ## Exceptions
 Add an entry to `security/exceptions.yaml` with `id`, `owner`, `reason`, `approved`, `expires`

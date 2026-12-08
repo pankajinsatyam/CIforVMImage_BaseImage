@@ -38,6 +38,9 @@ jobs:
       COSIGN_PUBLIC_KEY_REF: ${{ vars.COSIGN_PUBLIC_KEY_REF }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: sigstore/cosign-installer@v3
       - uses: imjasonh/setup-crane@v0.4
       - uses: oras-project/setup-oras@v1

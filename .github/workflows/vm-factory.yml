@@ -12,6 +12,8 @@ on:
       - "vm/**"
       - "base/vm-base.lock"
       - "security/**"
+      - "policies/**"
+      - ".checkov.yaml"
       - ".github/workflows/vm-factory.yml"
   workflow_dispatch:
     inputs:
@@ -35,6 +37,7 @@ concurrency:
 env:
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
   RECORD_NAME: golden-al2023-ami
+  CHECKOV_VERSION: "3.4.14"
   PACKER_VERSION: "1.11.2"
 
 jobs:
@@ -56,6 +59,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Policy checks on workflows (Checkov)
+        run: |
+          # Packer templates are not a Checkov framework; this guards the factory's own workflows.
+          pip install --quiet "checkov==${CHECKOV_VERSION}"
+          checkov --config-file .checkov.yaml --framework github_actions
 
       - name: Is AWS configured?
         id: aws
@@ -131,6 +144,10 @@ jobs:
       - uses: hashicorp/setup-packer@v3
         with:
           version: ${{ env.PACKER_VERSION }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Active exceptions for the VM path
         run: |

@@ -1,0 +1,33 @@
+# Checkov settings for the golden image factory.
+# Run from the repo root:  checkov --config-file .checkov.yaml
+#
+# What it checks:
+#   dockerfile      - every image Dockerfile (built-in CIS-style rules + our rules in policies/checkov/)
+#   github_actions  - the factory's own workflows (permissions, injection risks, unsafe patterns)
+
+directory:
+  - .
+framework:
+  - dockerfile
+  - github_actions
+external-checks-dir:
+  - policies/checkov
+
+# Test fixtures are not real images (the consumer Dockerfile inherits its USER from the golden base).
+skip-path:
+  - tests/
+
+skip-check:
+  # Our CKV_GOLDEN_1 replaces this: it understands the pipeline's digest-pinned ${BASE_IMAGE},
+  # and a digest pin is stricter than "not latest".
+  - CKV_DOCKER_7
+  # A base image has no service to health-check; app images built FROM it add their own.
+  - CKV_DOCKER_2
+  # SLSA rule: "manual-run inputs must be empty". Our only build input is refresh_base, which just
+  # asks for the newest base; the base actually used is committed to Git and recorded in provenance.
+  # The other inputs belong to non-build workflows (promote, lifecycle, demo).
+  - CKV_GHA_7
+
+compact: true
+quiet: true
+skip-download: true   # do not call the Prisma Cloud API for guideline links
